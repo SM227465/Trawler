@@ -1,5 +1,5 @@
-import { createReadStream } from "node:fs";
-import { readdir, stat } from "node:fs/promises";
+import type { ReadStream } from "node:fs";
+import { type FileHandle, open, readdir, stat } from "node:fs/promises";
 import path from "node:path";
 // archiver v8 exports named classes; the callable default of v5/v6 is gone.
 import { ZipArchive } from "archiver";
@@ -26,6 +26,8 @@ import { resolveRealPath } from "./filePath";
 
 const MAX_CONCURRENT = 2;
 let active = 0;
+
+export const zipSlotsInUse = () => active;
 
 export interface ZipEntry {
 	absPath: string;
@@ -76,24 +78,7 @@ export async function collectEntries(relDir: string): Promise<ZipEntry[]> {
 	return out;
 }
 
-export async function streamZip(relDir: string, res: Response): Promise<void> {
-	if (active >= MAX_CONCURRENT) {
-		res.status(503).setHeader("Retry-After", "30").end();
-		return;
-	}
-
-	const entries = await collectEntries(relDir);
-	if (entries.length === 0) {
-		res.status(404).end();
-		return;
-	}
-
-	active++;
-	const name = path.basename(relDir) || "download";
-	const archive = new ZipArchive({ zlib: { level: 0 }, store: true, forceZip64: true });
-
-	// Set headers only once we know there is something to send — after this
-	// point an error can no longer become a clean status code.
+function setZipHeaders(res: Response, name: string) {
 	res.setHeader("Content-Type", "application/zip");
 	res.setHeader(
 		"Content-Disposition",
@@ -101,6 +86,64 @@ export async function streamZip(relDir: string, res: Response): Promise<void> {
 	);
 	// The response is chunked; make it explicit that ranges are not supported.
 	res.setHeader("Accept-Ranges", "none");
+}
+
+/**
+ * Starts the zip and returns; the rest runs on the response's events.
+ *
+ * The slot belongs to the response: taken here, given back on its `close`, which
+ * fires however it ends. It used to wait on archive.finalize(), a promise that
+ * never settles once the archive is aborted, so each cancelled download kept its
+ * slot for good and the third attempt got a 503 until the API restarted.
+ */
+export async function streamZip(relDir: string, res: Response): Promise<void> {
+	const name = path.basename(relDir) || "download";
+
+	// Express routes HEAD to GET handlers, and Node discards a HEAD's body rather
+	// than pushing back. Download managers probe with HEAD first, and that probe
+	// used to read the entire folder off disk, holding a slot, for nobody.
+	if (res.req.method === "HEAD") {
+		const found = (await collectEntries(relDir)).length > 0;
+		if (found) setZipHeaders(res, name);
+		res.status(found ? 200 : 404).end();
+		return;
+	}
+
+	if (active >= MAX_CONCURRENT) {
+		res
+			.status(503)
+			.setHeader("Retry-After", "30")
+			.type("text/plain")
+			.send("Two folders are already being zipped. Try again when one of them finishes.\n");
+		return;
+	}
+
+	// Before the first await, or two requests can both pass the check above.
+	active++;
+	const archive = new ZipArchive({ zlib: { level: 0 }, store: true, forceZip64: true });
+	let current: ReadStream | null = null;
+	let closed = false;
+
+	res.once("close", () => {
+		active--;
+		closed = true;
+		if (res.writableFinished) return;
+		// The client went away. Nothing else will ever finish reading this file.
+		current?.destroy();
+		archive.abort();
+		archive.destroy();
+	});
+
+	const entries = await collectEntries(relDir);
+	if (closed) return;
+	if (entries.length === 0) {
+		res.status(404).end();
+		return;
+	}
+
+	// Set headers only once we know there is something to send — after this
+	// point an error can no longer become a clean status code.
+	setZipHeaders(res, name);
 
 	archive.on("warning", (err: Error) => logger.warn({ err, relDir }, "zip warning"));
 	archive.on("error", (err: Error) => {
@@ -108,20 +151,48 @@ export async function streamZip(relDir: string, res: Response): Promise<void> {
 		res.destroy(err);
 	});
 
-	// If the client goes away, stop reading files immediately.
-	res.on("close", () => {
-		if (!res.writableEnded) archive.abort();
-	});
+	// One file open at a time, each opened when its turn comes. Opening them all up
+	// front held a descriptor per file for the whole transfer, and with no listener
+	// on those streams an unreadable file took the whole API down.
+	let next = 0;
+	const appendNext = async () => {
+		if (closed) return;
+		const entry = entries[next++];
+		if (!entry) {
+			// A rejection here is also an `error` event, handled above.
+			archive.finalize().catch(() => {});
+			return;
+		}
+
+		let file: FileHandle;
+		try {
+			file = await open(entry.absPath);
+		} catch (err) {
+			// Deleted since the listing, so it is no longer part of this folder. Hours
+			// into a big transfer, that must not cost the rest of the download.
+			if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+				logger.warn({ relDir, file: entry.relPath }, "zip skipped a file deleted since the listing");
+				return appendNext();
+			}
+			return cut(err as Error, entry.relPath);
+		}
+		if (closed) return void file.close();
+
+		current = file.createReadStream();
+		current.on("error", (err) => cut(err, entry.relPath));
+		archive.append(current, { name: `${name}/${entry.relPath}` });
+	};
+	// A zip cannot report an error once it has started, so the transfer is cut, which
+	// the client sees as a failed download rather than a silently incomplete one.
+	const cut = (err: Error, file: string) => {
+		logger.error({ err, relDir, file }, "zip could not read a file");
+		res.destroy(err);
+	};
+	archive.on("entry", () => void appendNext());
 
 	archive.pipe(res);
-	for (const e of entries) archive.append(createReadStream(e.absPath), { name: `${name}/${e.relPath}` });
+	void appendNext();
 
 	const total = entries.reduce((sum, e) => sum + e.size, 0);
 	logger.info({ relDir, files: entries.length, totalBytes: total }, "streaming zip");
-
-	try {
-		await archive.finalize();
-	} finally {
-		active--;
-	}
 }
