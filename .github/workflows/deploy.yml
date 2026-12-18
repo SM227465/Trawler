@@ -26,7 +26,15 @@ jobs:
 
     strategy:
       matrix:
-        app: [api, web]
+        include:
+          - { app: api, context: ./apps/api, target: runner }
+          - { app: web, context: ./apps/web, target: runner }
+          # The opt-in TeraBox daemon (unofficial rclone-extra fork, built from
+          # a pinned commit). Built here even though most installs never run
+          # it: compiling rclone takes more RAM than a 1 GB server has. The
+          # Dockerfile cross-compiles, so arm64 does not run under QEMU, and
+          # the cache makes this a no-op until the Dockerfile changes.
+          - { app: rclone-terabox, context: ./infra/rclone-terabox, target: "" }
 
     steps:
       - uses: actions/checkout@v4
@@ -54,8 +62,8 @@ jobs:
 
       - uses: docker/build-push-action@v6
         with:
-          context: ./apps/${{ matrix.app }}
-          target: runner
+          context: ${{ matrix.context }}
+          target: ${{ matrix.target }}
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
@@ -117,8 +125,17 @@ jobs:
             # Retried, because a registry that times out once usually does not
             # time out three times, and the alternative is a red deploy over a
             # blip on someone else's network.
+            #
+            # The TeraBox daemon only where it is switched on. `config --services`
+            # lists the services whose profile is active (COMPOSE_PROFILES in the
+            # server's .env), so a box that never enabled it never downloads the
+            # fork.
+            services="api web worker migrate"
+            if docker compose -f docker-compose.yml -f docker-compose.prod.yml config --services | grep -qx rclone-terabox; then
+              services="$services rclone-terabox"
+            fi
             for attempt in 1 2 3; do
-              if docker compose -f docker-compose.yml -f docker-compose.prod.yml pull api web worker migrate; then
+              if docker compose -f docker-compose.yml -f docker-compose.prod.yml pull $services; then
                 break
               fi
               if [ "$attempt" = 3 ]; then

@@ -71,7 +71,16 @@ const inputCls = cn(
 	"text-sm text-fg outline-none transition-colors focus:border-accent placeholder:text-fg-subtle",
 );
 
-export function AddRemoteDialog({ open, onClose }: { open: boolean; onClose: () => void }) {
+export function AddRemoteDialog({
+	open,
+	onClose,
+	terabox,
+}: {
+	open: boolean;
+	onClose: () => void;
+	/** Whether the server runs the TeraBox daemon, so TeraBox can be offered. */
+	terabox: boolean;
+}) {
 	const qc = useQueryClient();
 	// Two genuinely different setups, not two styles of the same one: a bucket
 	// takes a key pair typed here, a personal cloud takes a token obtained
@@ -109,7 +118,7 @@ export function AddRemoteDialog({ open, onClose }: { open: boolean; onClose: () 
 					{(
 						[
 							["bucket", "Object storage", "S3, R2, B2 — a key and a secret"],
-							["cloud", "Personal cloud", "Drive, OneDrive, Dropbox, pCloud"],
+							["cloud", "Personal cloud", `Drive, OneDrive, Dropbox, pCloud${terabox ? ", TeraBox" : ""}`],
 						] as const
 					).map(([id, label, hint]) => (
 						<button
@@ -130,7 +139,7 @@ export function AddRemoteDialog({ open, onClose }: { open: boolean; onClose: () 
 					))}
 				</div>
 
-				{mode === "cloud" && <AddOAuthRemote onDone={onClose} />}
+				{mode === "cloud" && <AddOAuthRemote onDone={onClose} terabox={terabox} />}
 
 				{mode === "bucket" && (
 					<>

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { normaliseTeraboxCookie, teraboxDomain } from "./terabox";
 
 /**
  * The providers phase 1 ships.
@@ -89,6 +90,44 @@ export const CreateOAuthRemoteSchema = z.object({
 		/** Everything lands under this folder. No bucket — the account is the root. */
 		prefix: z.string().max(255).optional(),
 	}),
+});
+
+/**
+ * The bare `ndus` value, or a whole pasted Cookie header that contains one.
+ *
+ * Only CHECKED here: validateRequest discards the parsed result, so the service
+ * extracts the value itself with the same function.
+ */
+const teraboxCookie = z
+	.string()
+	.min(1)
+	.max(8192)
+	.refine(
+		(raw) => normaliseTeraboxCookie(raw) !== null,
+		"That does not contain an ndus cookie. Copy the value of `ndus` from terabox.com's cookies.",
+	);
+
+export const CreateTeraboxRemoteSchema = z.object({
+	body: z.object({
+		name: remoteName,
+		cookie: teraboxCookie,
+		/** The site the account is served from, as in the browser's address bar. */
+		domain: z
+			.string()
+			.max(2048)
+			.optional()
+			.refine(
+				(v) => teraboxDomain(v) !== null,
+				"That is not a TeraBox address. Copy it from the address bar, e.g. dm.1024terabox.com",
+			),
+		/** Everything lands under this folder. No bucket: the account is the root. */
+		prefix: z.string().max(255).optional(),
+	}),
+});
+
+export const UpdateTeraboxCookieSchema = z.object({
+	params: z.object({ name: remoteName }),
+	body: z.object({ cookie: teraboxCookie }),
 });
 
 export const RemoteNameParams = z.object({ params: z.object({ name: remoteName }) });

@@ -76,6 +76,12 @@ const envSchema = z.object({
 	// network and MUST NOT be published: it can read and write every remote the
 	// user has configured.
 	RCLONE_URL: z.string().default("http://rclone:5572"),
+	// The SEPARATE daemon built from the unofficial rclone-extra fork, for
+	// TeraBox only. Off by default. Turning on the `terabox` compose profile in
+	// .env turns it on here too (the api reads the same file), so this needs
+	// setting only when the daemon lives somewhere else.
+	RCLONE_TERABOX_URL: z.string().default(""),
+	COMPOSE_PROFILES: z.string().default(""),
 });
 
 const parsedEnv = envSchema.safeParse(process.env);

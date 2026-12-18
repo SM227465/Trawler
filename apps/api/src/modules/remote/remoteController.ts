@@ -36,6 +36,33 @@ class RemoteController {
 		handleServiceResponse(result, res);
 	};
 
+	public createTerabox: RequestHandler = async (req: Request, res: Response) => {
+		const result = await remoteService.createTerabox(req.body);
+		if (result.success) {
+			// Never the cookie: holding it is being logged in to the account.
+			audit.recordFromRequest(req, {
+				action: "storage.remote.add",
+				targetType: "remote",
+				targetId: req.body.name,
+				metadata: { kind: "terabox", auth: "cookie" },
+			});
+		}
+		handleServiceResponse(result, res);
+	};
+
+	public updateTeraboxCookie: RequestHandler = async (req: Request, res: Response) => {
+		const result = await remoteService.updateTeraboxCookie(req.params.name, req.body.cookie);
+		if (result.success) {
+			audit.recordFromRequest(req, {
+				action: "storage.remote.credentials",
+				targetType: "remote",
+				targetId: req.params.name,
+				metadata: { kind: "terabox" },
+			});
+		}
+		handleServiceResponse(result, res);
+	};
+
 	public test: RequestHandler = async (req: Request, res: Response) => {
 		handleServiceResponse(await remoteService.test(req.params.name), res);
 	};

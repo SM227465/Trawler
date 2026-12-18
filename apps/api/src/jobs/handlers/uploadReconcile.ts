@@ -1,6 +1,7 @@
 import { logger } from "@/common/utils/logger";
-import { rclone } from "@/integrations/rclone/client";
+import { daemonFor } from "@/integrations/rclone/client";
 import { egressRepository } from "@/modules/egress/egressRepository";
+import { remoteRepository } from "@/modules/remote/remoteRepository";
 import { uploadRepository } from "@/modules/upload/uploadRepository";
 import { egressDelta, groupFor, uploadService } from "@/modules/upload/uploadService";
 
@@ -20,6 +21,10 @@ export async function uploadReconcileHandler() {
 	if (active.length === 0) return { checked: 0, finished: 0 };
 
 	let finished = 0;
+	// Job ids are per daemon, so each row is asked about on the daemon that owns
+	// its remote. Removing a remote is refused while it has live transfers, so
+	// a row here always still has its record.
+	const meta = await remoteRepository.all();
 
 	for (const row of active) {
 		// Queued rows are the pump's business, not this loop's — starting one here
@@ -28,6 +33,8 @@ export async function uploadReconcileHandler() {
 		if (row.status === "queued") continue;
 
 		if (row.rcloneJobId === null) continue;
+
+		const rclone = daemonFor(meta[row.remoteName]?.kind);
 
 		try {
 			const job = await rclone.jobStatus(row.rcloneJobId);

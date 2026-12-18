@@ -31,6 +31,10 @@ or a spare machine in a cupboard.
   Link previews render in chat apps; a locked link leaks nothing.
 - **Manage storage** — see what is idle, clean up on demand. Nothing is ever
   deleted automatically unless you turn that on.
+- **Copy to cloud storage** — S3, R2, B2, Wasabi, Google Drive, OneDrive,
+  Dropbox and pCloud, through rclone. Browse them and restore from them too.
+  TeraBox is available as an opt-in extra through an unofficial rclone fork
+  (see the deployment guide).
 - **Stay inside your allowance** — global speed caps, seeding limits, and egress
   accounting with a hard stop, because free tiers meter outbound traffic.
 - **Watch the box** — live CPU, memory, network and disk charts.
@@ -150,8 +154,6 @@ full annotated list. The ones worth knowing:
 
 ## Roadmap
 
-- **Storage backends** — S3, Google Drive, MEGA, pCloud and friends, so finished
-  downloads can be pushed to storage you already pay for
 - Per-torrent telemetry: peers, trackers, piece map
 - Transcoding for containers browsers cannot play
 - Audit log

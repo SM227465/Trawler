@@ -93,6 +93,15 @@ services:
       - /data/downloads:/downloads
       - /data/rclone:/config
 
+  # Built by CI like api and web. Compiling rclone needs more RAM than this box
+  # has, so it is never built here.
+  rclone-terabox:
+    build: !reset null
+    image: ${IMAGE_BASE:-ghcr.io/OWNER/trawler}-rclone-terabox:${IMAGE_TAG:-latest}
+    volumes: !override
+      - /data/downloads:/downloads
+      - /data/rclone-terabox:/config
+
   webdav:
     volumes: !override
       - /data/downloads:/data:ro

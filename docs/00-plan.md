@@ -501,6 +501,18 @@ chat, and downloads. Revoking kills it immediately.
       own app. Restores reuse the upload pipeline with the direction flipped:
       same progress, same reconciler, same terminal states. They are NOT counted
       against the egress allowance, because inbound traffic is not metered.
+- [x] 11.7 TeraBox, opt-in (`COMPOSE_PROFILES=terabox`). Upstream rclone has no
+      TeraBox backend and TeraBox has no API an individual can get keys for, so
+      this uses the unofficial rclone-extra fork, which signs in with the
+      browser's `ndus` cookie. The fork runs as a SECOND daemon, built from a
+      pinned commit in CI. It holds the TeraBox cookie and nothing else, on a
+      network shared only with api and worker, so it cannot reach the main
+      daemon, Postgres or qBittorrent. Every call that addresses a remote picks
+      its daemon by the remote's recorded kind, because job ids are per daemon
+      and asking the wrong one answers about a different transfer. For the same
+      reason names are unique across both daemons, and a remote with live
+      transfers cannot be removed. The cookie expires on its own, so it can be
+      replaced in place; a new cookie that fails the test is rolled back.
 
 **Exit:** running on the Oracle box, reachable at the real domain, self-managing.
 

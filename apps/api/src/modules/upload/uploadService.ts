@@ -5,11 +5,11 @@ import { ErrorCode } from "@/common/models/errorCodes";
 import { ServiceResponse } from "@/common/models/serviceResponse";
 import { env } from "@/common/utils/envConfig";
 import { logger } from "@/common/utils/logger";
-import { rclone } from "@/integrations/rclone/client";
+import { daemonFor } from "@/integrations/rclone/client";
 import { egressRepository } from "@/modules/egress/egressRepository";
 import { resolveDownloadPath, resolveRealPath } from "@/modules/file/filePath";
 import { remoteRepository } from "@/modules/remote/remoteRepository";
-import { remoteFs } from "@/modules/remote/remoteService";
+import { daemonForRemote, remoteFs } from "@/modules/remote/remoteService";
 import { uploadRepository } from "./uploadRepository";
 
 /** rclone addresses the local side by a real path inside its own container. */
@@ -141,7 +141,7 @@ class UploadService {
 			//
 			// Only when the provider actually reports free space: S3 has no such
 			// number, and `about` returning nothing means unknown, not full.
-			const about = await rclone.about(remoteFs(remoteName, meta.bucket, meta.prefix));
+			const about = await daemonFor(meta.kind).about(remoteFs(remoteName, meta.bucket, meta.prefix));
 			if (about?.free != null && sizeBytes > about.free) {
 				logger.info({ remoteName, rel, sizeBytes, free: about.free }, "upload refused - will not fit");
 				return ServiceResponse.failure(
@@ -236,6 +236,7 @@ class UploadService {
 			// between the two.
 			const localFs = `${LOCAL_ROOT}/${row.srcPath}`;
 			const group = groupFor(row.id);
+			const rclone = await daemonForRemote(row.remoteName);
 
 			// Which end is a directory decides the endpoint, and only the local
 			// side can be stat'd. Uploading: ask the filesystem. Restoring: ask
@@ -290,12 +291,14 @@ class UploadService {
 	async list() {
 		const rows = await uploadRepository.recent(50);
 		const live = rows.filter((r) => r.status === "running");
+		// One read for every row, not one per row: this runs on every poll.
+		const meta = live.length > 0 ? await remoteRepository.all() : {};
 
 		const stats = new Map<string, { bytes: number; speed: number; eta: number | null }>();
 		await Promise.all(
 			live.map(async (r) => {
 				try {
-					const s = await rclone.groupStats(groupFor(r.id));
+					const s = await daemonFor(meta[r.remoteName]?.kind).groupStats(groupFor(r.id));
 					stats.set(r.id, { bytes: s.bytes ?? 0, speed: s.speed ?? 0, eta: s.eta ?? null });
 				} catch {
 					/* rclone restarted or the group has expired — fall back to the row */
@@ -346,6 +349,7 @@ class UploadService {
 			return ServiceResponse.success("Already finished", row);
 		}
 
+		const rclone = await daemonForRemote(row.remoteName);
 		if (row.rcloneJobId !== null) await rclone.stopJob(row.rcloneJobId).catch(() => undefined);
 
 		// Whatever was sent before the stop is spent. Reconcile will not see this

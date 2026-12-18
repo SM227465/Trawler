@@ -57,6 +57,10 @@ export class RcloneClient {
 	 * rather than a rejected credential.
 	 */
 	private async rc<T>(path: string, body: Record<string, unknown> = {}, timeoutMs = 15_000): Promise<T> {
+		// No address means switched off (the TeraBox daemon on most installs).
+		// Answered here, with no network call at all: see teraboxUrl().
+		if (!this.baseUrl) throw new RcloneError("rclone unreachable: not configured");
+
 		let res: Response;
 		try {
 			res = await fetch(`${this.baseUrl}/${path}`, {
@@ -190,6 +194,17 @@ export class RcloneClient {
 		}
 
 		throw new RcloneError(lastError || "rclone did not finish configuring the remote");
+	}
+
+	/**
+	 * Changes some settings of an existing remote and keeps the rest.
+	 *
+	 * For a credential that expires on its own, like the TeraBox cookie:
+	 * re-creating the remote to change one field would throw away whatever the
+	 * backend saved into its own config since.
+	 */
+	async updateRemote(name: string, parameters: Record<string, string>): Promise<void> {
+		await this.rc("config/update", { name, parameters, opt: { obscure: true, nonInteractive: true } });
 	}
 
 	/** Renames are not supported by rc; replace is create-over-the-same-name. */
@@ -338,9 +353,12 @@ const SECRET_FIELDS = new Set([
 	"key",
 	"sas_url",
 	"service_principal_file",
+	// TeraBox signs in with a browser session cookie, and holding it is being
+	// logged in. None of the patterns below catch the word.
+	"cookie",
 ]);
 
-const looksSecret = (k: string) => /secret|password|token|_key$|^pass/i.test(k);
+const looksSecret = (k: string) => /secret|password|token|cookie|_key$|^pass/i.test(k);
 
 export function redactConfig(cfg: RcRemoteConfig): RcRemoteConfig {
 	const out: RcRemoteConfig = {};
@@ -352,11 +370,58 @@ export function redactConfig(cfg: RcRemoteConfig): RcRemoteConfig {
 
 export const rclone = new RcloneClient();
 
+/**
+ * The second daemon, built from the unofficial rclone-extra fork, which is the
+ * only rclone with a TeraBox backend.
+ *
+ * Separate so the fork never sees the Drive token or an S3 key: it holds the
+ * TeraBox cookie and nothing else, and its network cannot reach the main
+ * daemon. It is opt-in (the `terabox` compose profile), so on most installs
+ * it has no address, answers nothing, and TeraBox is simply not offered.
+ */
+export const rcloneTerabox = new RcloneClient(teraboxUrl(env).replace(/\/$/, ""));
+
+/**
+ * Where the TeraBox daemon is, or "" when it is switched off.
+ *
+ * Off means NO ADDRESS, not an address that fails. Asking for a container that
+ * does not exist is not free: Docker's DNS forwards the unknown name upstream,
+ * and every Storage page load waited ~2.8 s for "no such host", on every
+ * install that never turned TeraBox on.
+ *
+ * The compose profile is the switch, so the api follows it: the api's
+ * env_file is the same .env that Compose reads COMPOSE_PROFILES from. An
+ * explicit RCLONE_TERABOX_URL wins, for a daemon that lives elsewhere.
+ */
+export function teraboxUrl(e: { RCLONE_TERABOX_URL: string; COMPOSE_PROFILES: string }): string {
+	if (e.RCLONE_TERABOX_URL) return e.RCLONE_TERABOX_URL;
+	const profiles = e.COMPOSE_PROFILES.split(",").map((p) => p.trim());
+	return profiles.includes("terabox") ? "http://rclone-terabox:5572" : "";
+}
+
+export const TERABOX_KIND = "terabox";
+
+/**
+ * Which daemon owns a remote, by the kind recorded when it was added.
+ *
+ * Remote names, job ids and stats groups are all per daemon. Job 3 on one is
+ * unrelated to job 3 on the other, so asking the wrong one does not fail: it
+ * answers about somebody else's transfer. Every call that addresses a remote
+ * goes through here.
+ */
+export function daemonFor(kind: string | null | undefined): RcloneClient {
+	return kind === TERABOX_KIND ? rcloneTerabox : rclone;
+}
+
 /** Logged once at boot so a misconfigured RCLONE_URL is visible immediately. */
 export async function logRcloneAvailability(): Promise<void> {
 	if (await rclone.reachable()) {
 		logger.info({ version: await rclone.version().catch(() => "unknown") }, "rclone remote control available");
 	} else {
 		logger.info("rclone remote control not reachable - external storage disabled");
+	}
+	// Silent when absent: that is the default, not a fault.
+	if (await rcloneTerabox.reachable()) {
+		logger.info({ version: await rcloneTerabox.version().catch(() => "unknown") }, "TeraBox daemon available");
 	}
 }

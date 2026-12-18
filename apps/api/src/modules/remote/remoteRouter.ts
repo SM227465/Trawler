@@ -5,7 +5,14 @@ import { createApiResponse } from "@/api-docs/openAPIResponseBuilders";
 import { requireAuth } from "@/common/middleware/requireAuth";
 import { validateRequest } from "@/common/utils/httpHandlers";
 import { remoteController } from "./remoteController";
-import { CreateOAuthRemoteSchema, CreateRemoteSchema, RemoteNameParams, RemoteSchema } from "./remoteModel";
+import {
+	CreateOAuthRemoteSchema,
+	CreateRemoteSchema,
+	CreateTeraboxRemoteSchema,
+	RemoteNameParams,
+	RemoteSchema,
+	UpdateTeraboxCookieSchema,
+} from "./remoteModel";
 
 export const remoteRegistry = new OpenAPIRegistry();
 export const remoteRouter: Router = express.Router();
@@ -46,6 +53,31 @@ remoteRegistry.registerPath({
 });
 // Before /:name/test, or "oauth" would be read as a remote name.
 remoteRouter.post("/oauth", validateRequest(CreateOAuthRemoteSchema), remoteController.createOAuth);
+
+remoteRegistry.registerPath({
+	method: "post",
+	path: "/api/v1/remotes/terabox",
+	tags: ["Remote"],
+	description:
+		"Add a TeraBox remote from the browser's `ndus` session cookie. Handled by a separate daemon built from the unofficial rclone-extra fork, and only offered when that daemon is running. Only the `ndus` value is kept, even when a whole Cookie header is sent.",
+	request: { body: { content: { "application/json": { schema: CreateTeraboxRemoteSchema.shape.body } } } },
+	responses: createApiResponse(z.object({}).passthrough(), "Remote added"),
+});
+remoteRouter.post("/terabox", validateRequest(CreateTeraboxRemoteSchema), remoteController.createTerabox);
+
+remoteRegistry.registerPath({
+	method: "put",
+	path: "/api/v1/remotes/{name}/cookie",
+	tags: ["Remote"],
+	description:
+		"Replace an expired TeraBox cookie. The new one is tested first, and the old one is put back if the test fails.",
+	request: {
+		params: z.object({ name: z.string() }),
+		body: { content: { "application/json": { schema: UpdateTeraboxCookieSchema.shape.body } } },
+	},
+	responses: createApiResponse(z.object({}).passthrough(), "Cookie updated"),
+});
+remoteRouter.put("/:name/cookie", validateRequest(UpdateTeraboxCookieSchema), remoteController.updateTeraboxCookie);
 
 remoteRegistry.registerPath({
 	method: "post",
