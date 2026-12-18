@@ -1,9 +1,10 @@
 "use client";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, Cloud, FolderOpen, LoaderCircle, Plus, Trash2 } from "lucide-react";
+import { Check, Cloud, FolderOpen, KeyRound, LoaderCircle, Plus, Trash2 } from "lucide-react";
 import { useState } from "react";
 import { AddRemoteDialog } from "@/components/storage/AddRemoteDialog";
 import { RemoteBrowser } from "@/components/storage/RemoteBrowser";
+import { UpdateTeraboxCookie } from "@/components/storage/TeraboxRemote";
 import { Button } from "@/components/ui/Button";
 import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { api, type Remote } from "@/lib/api";
@@ -19,12 +20,14 @@ const KIND_LABEL: Record<string, string> = {
 	onedrive: "OneDrive",
 	dropbox: "Dropbox",
 	pcloud: "pCloud",
+	terabox: "TeraBox",
 };
 
 function Row({ remote }: { remote: Remote }) {
 	const qc = useQueryClient();
 	const [confirming, setConfirming] = useState(false);
 	const [browsing, setBrowsing] = useState(false);
+	const [renewing, setRenewing] = useState(false);
 
 	const test = useMutation({ mutationFn: () => api.testRemote(remote.name) });
 	const remove = useMutation({
@@ -75,6 +78,15 @@ function Row({ remote }: { remote: Remote }) {
 					Test
 				</Button>
 
+				{/* The TeraBox cookie expires on its own. Replacing it here keeps the
+				    remote's name, history and archive setting. */}
+				{remote.kind === "terabox" && (
+					<Button size="sm" variant="ghost" onClick={() => setRenewing(true)}>
+						<KeyRound className="size-3.5" aria-hidden />
+						Update cookie
+					</Button>
+				)}
+
 				<Button
 					size="icon"
 					variant="ghost"
@@ -88,6 +100,16 @@ function Row({ remote }: { remote: Remote }) {
 			</span>
 
 			<RemoteBrowser open={browsing} onClose={() => setBrowsing(false)} remote={remote.name} />
+
+			{remote.kind === "terabox" && (
+				<UpdateTeraboxCookie
+					name={remote.name}
+					open={renewing}
+					onClose={() => setRenewing(false)}
+					// The old failure is about the cookie that was just replaced.
+					onUpdated={() => test.reset()}
+				/>
+			)}
 
 			<ConfirmDialog
 				open={confirming}
@@ -103,6 +125,11 @@ function Row({ remote }: { remote: Remote }) {
 					<strong className="text-fg">Nothing is deleted at the provider</strong> — anything already uploaded stays
 					exactly where it is.
 				</p>
+				{remove.isError && (
+					<p className="mt-3 rounded-[var(--ct-radius-sm)] bg-status-errored-soft px-3 py-2 text-sm text-status-errored">
+						{remove.error instanceof Error ? remove.error.message : "Could not remove it."}
+					</p>
+				)}
 			</ConfirmDialog>
 		</li>
 	);
@@ -151,7 +178,7 @@ export function RemotesPanel() {
 				gigabyte sent to a share link.
 			</p>
 
-			<AddRemoteDialog open={adding} onClose={() => setAdding(false)} />
+			<AddRemoteDialog open={adding} onClose={() => setAdding(false)} terabox={Boolean(data?.terabox)} />
 		</section>
 	);
 }

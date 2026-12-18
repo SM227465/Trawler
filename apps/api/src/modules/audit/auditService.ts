@@ -36,6 +36,7 @@ export type AuditAction =
 	| "storage.evict"
 	| "storage.remote.add"
 	| "storage.remote.remove"
+	| "storage.remote.credentials"
 	| "storage.upload"
 	| "audit.clear";
 

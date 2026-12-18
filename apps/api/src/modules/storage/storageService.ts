@@ -3,7 +3,7 @@ import { ServiceResponse } from "@/common/models/serviceResponse";
 import { env } from "@/common/utils/envConfig";
 import { logger } from "@/common/utils/logger";
 import { qbt } from "@/integrations/qbittorrent/client";
-import { rclone } from "@/integrations/rclone/client";
+import { rclone, rcloneTerabox } from "@/integrations/rclone/client";
 import { egressStatus } from "@/modules/egress/egressGuard";
 import { torrentRepository } from "@/modules/torrent/torrentRepository";
 import { uploadRepository } from "@/modules/upload/uploadRepository";
@@ -82,7 +82,10 @@ export class StorageService {
 		// and the first sign of that would be a deleted torrent. Checked here so
 		// the mistake is impossible to save rather than merely unlikely.
 		if (patch.archiveRemote) {
-			const known = await rclone.listRemotes().catch(() => [] as string[]);
+			// Either daemon: a TeraBox remote is as valid an archive as any other.
+			const known = (
+				await Promise.all([rclone, rcloneTerabox].map((d) => d.listRemotes().catch(() => [] as string[])))
+			).flat();
 			if (!known.includes(patch.archiveRemote)) {
 				return ServiceResponse.failure(
 					`No storage called "${patch.archiveRemote}" is connected`,

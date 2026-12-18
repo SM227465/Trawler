@@ -58,6 +58,9 @@ services:
       # NO anonymous /app/node_modules volume: only /app/src is bind-mounted, so
       # nothing shadows node_modules — and an anonymous volume would SURVIVE
       # image rebuilds, silently pinning the old dependency set.
+    # `terabox` so it can reach the TeraBox daemon, which lives on no other
+    # network. Naming any network drops the implicit default, so it is listed.
+    networks: [default, terabox]
     depends_on:
       postgres:
         condition: service_healthy
@@ -89,6 +92,9 @@ services:
       # NO anonymous /app/node_modules volume: only /app/src is bind-mounted, so
       # nothing shadows node_modules — and an anonymous volume would SURVIVE
       # image rebuilds, silently pinning the old dependency set.
+    # The upload reconcile job runs here and polls whichever daemon owns a
+    # transfer, so the worker needs the TeraBox network as well as the api.
+    networks: [default, terabox]
     depends_on:
       postgres:
         condition: service_healthy
@@ -243,6 +249,50 @@ services:
     environment:
       RCLONE_CONFIG: /config/rclone.conf
 
+  # TeraBox: OPT-IN, and deliberately a SECOND rclone daemon.
+  #
+  # Upstream rclone has no TeraBox backend. This one is built from the
+  # unofficial rclone-extra fork (infra/rclone-terabox, pinned to a commit).
+  # It is kept apart from the daemon above so the fork never sees the Drive
+  # token or an S3 key: its config holds the TeraBox cookie and nothing else.
+  #
+  # ITS OWN NETWORK is the point. It is on `terabox` only, shared with api and
+  # worker. It cannot reach the main rclone daemon (unauthenticated on 5572),
+  # Postgres, or qBittorrent (no WebUI password). Put it on `default` and that
+  # separation is gone.
+  #
+  # Off unless COMPOSE_PROFILES=terabox is set in .env. When it is off, the api
+  # finds nothing at RCLONE_TERABOX_URL and the UI does not offer TeraBox.
+  #
+  # Same rules as the main daemon: never published, same tuning for this box.
+  # A free account uploads in 4 MiB pieces, five at a time, so about 20 MiB per
+  # file. Premium uses larger pieces for larger files, up to 128 MiB.
+  rclone-terabox:
+    profiles: ["terabox"]
+    build: ./infra/rclone-terabox
+    restart: unless-stopped
+    networks: [terabox]
+    command:
+      - rcd
+      - --rc-addr=:5572
+      - --rc-no-auth
+      - --transfers=2
+      - --checkers=2
+      - --buffer-size=0
+      - --contimeout=10s
+      - --timeout=60s
+      - --low-level-retries=3
+      - --retries=1
+      - --use-json-log
+      - --log-level=INFO
+    volumes:
+      # Same mount point as the main daemon: transfers name local paths under
+      # /downloads, whichever daemon runs them. RW for restores.
+      - ./data/downloads:/downloads
+      - ./data/rclone-terabox:/config
+    environment:
+      RCLONE_CONFIG: /config/rclone.conf
+
   # Read-only WebDAV over the finished downloads. rclone rather than a full
   # SFTP/Samba stack: one small static binary, no host users to manage, and it
   # speaks a protocol Windows, macOS and Linux all mount natively.
@@ -265,3 +315,7 @@ services:
     env_file: .env
     volumes:
       - ./data/downloads:/data:ro
+
+networks:
+  # Only api, worker and rclone-terabox are on this. See that service.
+  terabox:

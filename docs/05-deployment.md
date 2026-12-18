@@ -551,6 +551,51 @@ gunzip -c /data/backups/trawler-<stamp>.sql.gz | \
 Backups cover the database — your accounts, torrents, shares and settings — not
 the downloaded files themselves.
 
+### TeraBox (optional)
+
+Off by default. Official rclone cannot talk to TeraBox, and TeraBox gives
+individuals no API, so this runs a second rclone daemon built from the
+unofficial [rclone-extra](https://github.com/gulp79/rclone-extra) fork. It signs
+in with your browser's `ndus` cookie. The fork holds that cookie and nothing
+else, and runs on its own Docker network: it cannot reach your other remotes,
+the database or qBittorrent.
+
+To turn it on, add this line to `/opt/trawler/.env`. Compose and the api both
+read it from there.
+
+```bash
+COMPOSE_PROFILES=terabox
+```
+
+The next deploy pulls the image and starts it: the workflow pulls it only on a
+server where the profile is on. The image is built by that same workflow from a
+pinned commit of the fork, so it exists from the first deploy that includes
+this feature. Never build it on the server: compiling rclone needs 2–3 GB of
+RAM. Re-running the deploy workflow by hand works too (Actions → Deploy → Run
+workflow).
+
+Then open **Storage → Add storage → Personal cloud → TeraBox** and paste the
+`ndus` value. The form explains where to find it.
+
+Expect to maintain it:
+
+- **The cookie expires.** After some days, or as soon as the browser it came
+  from logs out, tests and uploads fail with "TeraBox did not accept the
+  cookie". Use **Update cookie** on that storage; the new one is tested first,
+  and the old one is kept if the test fails.
+- **TeraBox drops connections.** From some networks a good share of requests
+  time out or are reset. A failed add or test usually works on the next try.
+- **Free accounts are slow** to upload to, and heavy use can get the account
+  asked to pass a check in the browser.
+
+To turn it off again, remove the line from `.env` and remove the container.
+`up -d --remove-orphans` does **not** do it: a service whose profile is
+switched off is not an orphan to Compose.
+
+```bash
+trawler rm -sf rclone-terabox
+```
+
 ### After editing the Caddyfile
 
 **Caddy will not pick up your change on its own.** The Caddyfile is a bind

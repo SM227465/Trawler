@@ -1,9 +1,60 @@
 import { ErrorCode } from "@/common/models/errorCodes";
 import { ServiceResponse } from "@/common/models/serviceResponse";
 import { logger } from "@/common/utils/logger";
-import { RcloneError, rclone } from "@/integrations/rclone/client";
+import {
+	daemonFor,
+	type RcloneClient,
+	RcloneError,
+	rclone,
+	rcloneTerabox,
+	TERABOX_KIND,
+} from "@/integrations/rclone/client";
+import { uploadRepository } from "@/modules/upload/uploadRepository";
 import type { OAuthKind, RemoteKind } from "./remoteModel";
 import { remoteRepository } from "./remoteRepository";
+import { explainTeraboxError, normaliseTeraboxCookie, teraboxDomain } from "./terabox";
+
+/**
+ * The daemon that owns a remote. A name with no metadata goes to the main one,
+ * which is where every remote lived before there were two.
+ */
+export async function daemonForRemote(name: string): Promise<RcloneClient> {
+	return daemonFor((await remoteRepository.get(name))?.kind);
+}
+
+/**
+ * Names are unique across BOTH daemons.
+ *
+ * Metadata is keyed by name alone, so a second remote with the same name on the
+ * other daemon would overwrite the first one's kind, and from then on every
+ * call for either would go to whichever daemon the last one lives on.
+ */
+async function nameTaken(name: string): Promise<boolean> {
+	const [meta, main, terabox] = await Promise.all([
+		remoteRepository.get(name),
+		rclone.listRemotes().catch(() => [] as string[]),
+		rcloneTerabox.listRemotes().catch(() => [] as string[]),
+	]);
+	return meta !== null || main.includes(name) || terabox.includes(name);
+}
+
+const nameTakenFailure = (name: string) =>
+	ServiceResponse.failure(
+		`There is already a storage called "${name}"`,
+		null,
+		ErrorCode.VALIDATION_ERROR,
+		"REMOTE_EXISTS",
+	);
+
+const teraboxUnavailable = () =>
+	ServiceResponse.failure(
+		"TeraBox support is not running on this server",
+		null,
+		ErrorCode.INTERNAL_ERROR,
+		"TERABOX_UNAVAILABLE",
+	);
+
+const trimSlashes = (s: string | undefined) => (s ?? "").replace(/^\/+|\/+$/g, "");
 
 interface CreateInput {
 	name: string;
@@ -66,24 +117,43 @@ class RemoteService {
 		return rclone.reachable();
 	}
 
+	/**
+	 * Remotes from both daemons, as one list.
+	 *
+	 * `terabox` says whether the TeraBox daemon answered, which is what decides
+	 * whether the UI offers TeraBox at all. A daemon that fails to list is left
+	 * out rather than failing the whole list: one broken backend must not hide
+	 * the storage that still works.
+	 */
 	async list() {
-		if (!(await rclone.reachable())) {
-			return ServiceResponse.success("External storage is not running", { available: false, remotes: [] });
+		const [mainUp, teraboxUp] = await Promise.all([rclone.reachable(), rcloneTerabox.reachable()]);
+		if (!mainUp && !teraboxUp) {
+			return ServiceResponse.success("External storage is not running", {
+				available: false,
+				terabox: false,
+				remotes: [],
+			});
 		}
 
-		const [remotes, meta] = await Promise.all([rclone.remotesWithTypes(), remoteRepository.all()]);
+		const meta = await remoteRepository.all();
+		const daemons = [...(mainUp ? [rclone] : []), ...(teraboxUp ? [rcloneTerabox] : [])];
 		const detailed = await Promise.all(
-			remotes.map(async (r) => ({
-				name: r.name,
-				type: r.type,
-				kind: meta[r.name]?.kind ?? null,
-				bucket: meta[r.name]?.bucket ?? null,
-				prefix: meta[r.name]?.prefix ?? null,
-				// Redacted, always. The raw config contains a working secret key.
-				config: await rclone.remoteConfigRedacted(r.name).catch(() => ({})),
-			})),
+			daemons.map(async (daemon) => {
+				const remotes = await daemon.remotesWithTypes().catch(() => []);
+				return Promise.all(
+					remotes.map(async (r) => ({
+						name: r.name,
+						type: r.type,
+						kind: meta[r.name]?.kind ?? null,
+						bucket: meta[r.name]?.bucket ?? null,
+						prefix: meta[r.name]?.prefix ?? null,
+						// Redacted, always. The raw config contains a working secret key.
+						config: await daemon.remoteConfigRedacted(r.name).catch(() => ({})),
+					})),
+				);
+			}),
 		);
-		return ServiceResponse.success("Remotes", { available: true, remotes: detailed });
+		return ServiceResponse.success("Remotes", { available: true, terabox: teraboxUp, remotes: detailed.flat() });
 	}
 
 	/**
@@ -103,6 +173,8 @@ class RemoteService {
 				"RCLONE_UNAVAILABLE",
 			);
 		}
+
+		if (await nameTaken(input.name)) return nameTakenFailure(input.name);
 
 		const { type, parameters } = toRcloneConfig(input);
 
@@ -161,6 +233,8 @@ class RemoteService {
 			);
 		}
 
+		if (await nameTaken(input.name)) return nameTakenFailure(input.name);
+
 		const parameters: Record<string, string> = { token: input.token.trim() };
 		if (input.clientId) parameters.client_id = input.clientId;
 		if (input.clientSecret) parameters.client_secret = input.clientSecret;
@@ -195,13 +269,132 @@ class RemoteService {
 		return ServiceResponse.success("Remote added", { name: input.name, about: result.about });
 	}
 
+	/**
+	 * Adds a TeraBox remote, on the TeraBox daemon.
+	 *
+	 * Same shape as the others: create, prove it works, roll back if it does
+	 * not. The difference is the credential. It is the browser's `ndus` session
+	 * cookie, because TeraBox has no API an individual can get keys for. Only
+	 * that one value is stored, even when a whole Cookie header was pasted.
+	 */
+	async createTerabox(input: { name: string; cookie: string; domain?: string; prefix?: string }) {
+		if (!(await rcloneTerabox.reachable())) return teraboxUnavailable();
+
+		const domain = teraboxDomain(input.domain);
+		if (domain === null) {
+			return ServiceResponse.failure(
+				"That is not a TeraBox address",
+				null,
+				ErrorCode.VALIDATION_ERROR,
+				"VALIDATION_ERROR",
+			);
+		}
+
+		const ndus = normaliseTeraboxCookie(input.cookie);
+		if (!ndus) {
+			return ServiceResponse.failure(
+				"That does not contain an ndus cookie",
+				null,
+				ErrorCode.VALIDATION_ERROR,
+				"VALIDATION_ERROR",
+			);
+		}
+		if (await nameTaken(input.name)) return nameTakenFailure(input.name);
+
+		try {
+			await rcloneTerabox.createRemote(input.name, TERABOX_KIND, { cookie: ndus, ...(domain ? { domain } : {}) });
+		} catch (err) {
+			await rcloneTerabox.deleteRemote(input.name).catch(() => undefined);
+			logger.error({ err, name: input.name }, "could not create terabox remote");
+			return ServiceResponse.failure(
+				err instanceof RcloneError ? explainTeraboxError(err.message) : "Could not save the remote",
+				null,
+				ErrorCode.VALIDATION_ERROR,
+				"REMOTE_REJECTED",
+			);
+		}
+
+		const prefix = trimSlashes(input.prefix);
+		const result = await rcloneTerabox.testRemote(input.name, prefix);
+		if (!result.ok) {
+			await rcloneTerabox.deleteRemote(input.name).catch(() => undefined);
+			return ServiceResponse.failure(
+				explainTeraboxError(result.error),
+				null,
+				ErrorCode.VALIDATION_ERROR,
+				"REMOTE_UNREACHABLE",
+			);
+		}
+
+		await remoteRepository.set(input.name, { kind: TERABOX_KIND, bucket: "", prefix });
+
+		logger.info({ name: input.name }, "terabox remote configured");
+		return ServiceResponse.success("Remote added", { name: input.name, about: result.about });
+	}
+
+	/**
+	 * Swaps in a fresh cookie. The old one stops working on its own, after
+	 * some days, or as soon as the browser it came from logs out.
+	 *
+	 * An update rather than remove-and-add: the backend has written its own
+	 * state into the remote's config since, and the remote's history and
+	 * archive settings stay attached to the name. A cookie that fails the test
+	 * is rolled back, so a bad paste cannot replace one that still works.
+	 */
+	async updateTeraboxCookie(name: string, cookie: string) {
+		const meta = await remoteRepository.get(name);
+		if (!meta || meta.kind !== TERABOX_KIND) {
+			return ServiceResponse.failure(
+				"No TeraBox storage by that name",
+				null,
+				ErrorCode.RESOURCE_NOT_FOUND,
+				"REMOTE_NOT_FOUND",
+			);
+		}
+		if (!(await rcloneTerabox.reachable())) return teraboxUnavailable();
+
+		const ndus = normaliseTeraboxCookie(cookie);
+		if (!ndus) {
+			return ServiceResponse.failure(
+				"That does not contain an ndus cookie",
+				null,
+				ErrorCode.VALIDATION_ERROR,
+				"VALIDATION_ERROR",
+			);
+		}
+
+		const before = await rcloneTerabox.remoteConfig(name).catch(() => null);
+		// The backend saves a jsToken scraped with the OLD session. Left in place,
+		// every request would carry it alongside the new cookie.
+		await rcloneTerabox.updateRemote(name, { cookie: ndus, jsToken: "" });
+
+		const result = await rcloneTerabox.testRemote(name, meta.prefix);
+		if (!result.ok) {
+			if (before?.cookie) {
+				await rcloneTerabox
+					.updateRemote(name, { cookie: before.cookie, jsToken: before.jsToken ?? "" })
+					.catch((err) => logger.error({ err, name }, "could not restore the previous terabox cookie"));
+			}
+			return ServiceResponse.failure(
+				explainTeraboxError(result.error),
+				null,
+				ErrorCode.VALIDATION_ERROR,
+				"REMOTE_UNREACHABLE",
+			);
+		}
+
+		logger.info({ name }, "terabox cookie replaced");
+		return ServiceResponse.success("Cookie updated", { name, about: result.about });
+	}
+
 	async test(name: string) {
 		const meta = await remoteRepository.get(name);
 		const path = meta ? [meta.bucket, meta.prefix].filter(Boolean).join("/") : "";
-		const result = await rclone.testRemote(name, path);
-		return result.ok
-			? ServiceResponse.success("Reachable", { ok: true, about: result.about })
-			: ServiceResponse.failure(result.error, { ok: false }, ErrorCode.VALIDATION_ERROR, "REMOTE_UNREACHABLE");
+		const result = await daemonFor(meta?.kind).testRemote(name, path);
+		if (result.ok) return ServiceResponse.success("Reachable", { ok: true, about: result.about });
+
+		const error = meta?.kind === TERABOX_KIND ? explainTeraboxError(result.error) : result.error;
+		return ServiceResponse.failure(error, { ok: false }, ErrorCode.VALIDATION_ERROR, "REMOTE_UNREACHABLE");
 	}
 
 	/**
@@ -228,7 +421,7 @@ class RemoteService {
 		const parent = rel === "" ? null : rel.split("/").slice(0, -1).join("/");
 
 		try {
-			const entries = await rclone.listPath(remoteFs(name, meta.bucket, meta.prefix), rel);
+			const entries = await daemonFor(meta.kind).listPath(remoteFs(name, meta.bucket, meta.prefix), rel);
 			return ServiceResponse.success("Listing", {
 				path: rel,
 				parent,
@@ -255,8 +448,9 @@ class RemoteService {
 			}
 
 			logger.warn({ err, name, rel }, "remote listing failed");
+			const message = err instanceof RcloneError ? err.message : "Could not read that folder";
 			return ServiceResponse.failure(
-				err instanceof RcloneError ? err.message : "Could not read that folder",
+				meta.kind === TERABOX_KIND ? explainTeraboxError(message) : message,
 				null,
 				ErrorCode.INTERNAL_ERROR,
 				"REMOTE_UNREACHABLE",
@@ -270,7 +464,24 @@ class RemoteService {
 	 * that this app did not pay for.
 	 */
 	async remove(name: string) {
-		await rclone.deleteRemote(name).catch(() => undefined);
+		// Not while it is in use. A transfer's job id only means something to the
+		// daemon that owns the remote, and with the remote's record gone there
+		// is no way left to tell which daemon that was. The reconcile job would
+		// then ask the wrong one, and get an answer about a different transfer.
+		const busy = (await uploadRepository.active()).filter((r) => r.remoteName === name).length;
+		if (busy > 0) {
+			return ServiceResponse.failure(
+				`${name} has ${busy} transfer${busy === 1 ? "" : "s"} queued or running. Cancel ${busy === 1 ? "it" : "them"} first.`,
+				null,
+				ErrorCode.VALIDATION_ERROR,
+				"REMOTE_BUSY",
+			);
+		}
+
+		// From both daemons: names are unique across them, so this can only ever
+		// remove the one, and it also clears a remote left behind without a
+		// record, which would otherwise hold the name forever.
+		await Promise.all([rclone, rcloneTerabox].map((d) => d.deleteRemote(name).catch(() => undefined)));
 		await remoteRepository.remove(name);
 		logger.info({ name }, "remote removed - nothing deleted at the provider");
 		return ServiceResponse.success("Remote removed", { name });

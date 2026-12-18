@@ -146,7 +146,7 @@ export type OAuthKind = "drive" | "onedrive" | "dropbox" | "pcloud";
 export interface Remote {
 	name: string;
 	type: string;
-	kind: RemoteKind | OAuthKind | null;
+	kind: RemoteKind | OAuthKind | "terabox" | null;
 	bucket: string | null;
 	prefix: string | null;
 	config: Record<string, string>;
@@ -168,6 +168,8 @@ export interface RemoteListing {
 
 export interface RemoteList {
 	available: boolean;
+	/** Whether the opt-in TeraBox daemon is running. TeraBox is offered only when it is. */
+	terabox: boolean;
 	remotes: Remote[];
 }
 
@@ -204,6 +206,15 @@ export interface CreateOAuthRemoteInput {
 	token: string;
 	clientId?: string;
 	clientSecret?: string;
+	prefix?: string;
+}
+
+export interface CreateTeraboxRemoteInput {
+	name: string;
+	/** The `ndus` value, or a whole Cookie header containing it. */
+	cookie: string;
+	/** The site the account is on, as in the address bar. Empty means www.terabox.com. */
+	domain?: string;
 	prefix?: string;
 }
 
@@ -483,6 +494,15 @@ export const api = {
 
 	createOAuthRemote: (body: CreateOAuthRemoteInput) =>
 		apiFetch<{ name: string }>("/remotes/oauth", { method: "POST", body: JSON.stringify(body) }),
+
+	createTeraboxRemote: (body: CreateTeraboxRemoteInput) =>
+		apiFetch<{ name: string }>("/remotes/terabox", { method: "POST", body: JSON.stringify(body) }),
+
+	updateTeraboxCookie: (name: string, cookie: string) =>
+		apiFetch<{ name: string }>(`/remotes/${encodeURIComponent(name)}/cookie`, {
+			method: "PUT",
+			body: JSON.stringify({ cookie }),
+		}),
 
 	testRemote: (name: string) =>
 		apiFetch<{ ok: boolean }>(`/remotes/${encodeURIComponent(name)}/test`, { method: "POST" }),
